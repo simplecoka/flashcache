@@ -1,0 +1,20 @@
+# 编译产物
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+*.d
+
+# 备份文件
+*.bak
+
+# 二进制
+src/utils/flashcache_create
+src/utils/flashcache_destroy
+src/utils/flashcache_load
+src/utils/flashcache_setioctl
+src/utils/get_agsize
+utils/*.rpm
