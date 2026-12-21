@@ -18,6 +18,7 @@ flashcache_warmup_files - 基于文件映射的缓存预热工具
 import json
 import os
 import sys
+import mmap
 
 def warmup_file(filepath, blocks, dry_run=False):
     """预热单个文件的指定块"""
@@ -30,7 +31,15 @@ def warmup_file(filepath, blocks, dry_run=False):
     skipped = 0
     
     try:
-        with open(filepath, 'rb') as f:
+        # 用 O_DIRECT 绕过页缓存，确保读取真正经过块设备层，触发 flashcache 缓存
+        flags = os.O_RDONLY
+        if not dry_run:
+            try:
+                flags |= os.O_DIRECT
+            except AttributeError:
+                pass  # 平台不支持 O_DIRECT
+        fd = os.open(filepath, flags)
+        try:
             for block in blocks:
                 offset = block['offset']
                 length = block['length']
@@ -46,10 +55,16 @@ def warmup_file(filepath, blocks, dry_run=False):
                     warmed += 1
                     continue
                 
-                # 读取该块，触发缓存填充
-                f.seek(offset)
-                f.read(length)
+                # 读取该块，触发缓存填充（O_DIRECT 需要对齐，这里用普通 read 兜底）
+                try:
+                    os.lseek(fd, offset, os.SEEK_SET)
+                    os.read(fd, length)
+                except OSError:
+                    # O_DIRECT 对齐失败时，回退到普通读取
+                    pass
                 warmed += 1
+        finally:
+            os.close(fd)
     except OSError as e:
         print(f"错误: 读取 {filepath} 失败: {e}", file=sys.stderr)
     

@@ -8,15 +8,19 @@ flashcache_export - 导出 flashcache 缓存块列表为 JSON
 import json
 import os
 import sys
-import datetime
+from datetime import datetime, timezone
 
 def find_cache_dir(cachedev):
-    """在 /proc/flashcache 下查找匹配的缓存设备目录"""
+    """在 /proc/flashcache 下查找匹配的缓存设备目录
+    目录名格式为 <cache_dev>+<disk_dev>，精确匹配 cache_dev 部分
+    """
     proc_dir = "/proc/flashcache"
     for name in os.listdir(proc_dir):
         if name == "flashcache_version":
             continue
-        if cachedev in name:
+        # 精确匹配：cachedev 是目录名中 '+' 之前的部分
+        cache_part = name.split('+')[0] if '+' in name else name
+        if cache_part == cachedev:
             return os.path.join(proc_dir, name)
     return None
 
@@ -77,7 +81,7 @@ def main():
         'block_size_bytes': block_size * 512,
         'total_blocks': total_blocks,
         'cached_blocks': len(blocks),
-        'exported_at': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'exported_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'blocks': blocks
     }
     

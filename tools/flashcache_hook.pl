@@ -59,7 +59,11 @@ sub pre_start {
     my $cache_path = "/dev/mapper/$FLASHCACHE_DEV";
     if (! -b $cache_path) {
         print "  [pre-start] 缓存卷 $FLASHCACHE_DEV 不存在，尝试加载\n";
-        system("$FLASHCACHE_PATH/flashcache_load $CACHE_DEV $FLASHCACHE_DEV 2>/dev/null");
+        my $rc = system("$FLASHCACHE_PATH/flashcache_load $CACHE_DEV $FLASHCACHE_DEV 2>/dev/null");
+        if ($rc != 0) {
+            print "  [pre-start] 警告: flashcache_load 失败 (rc=$rc)，跳过预热\n";
+            return;
+        }
     }
 
     # 2. 挂载缓存卷（如果未挂载）
@@ -69,7 +73,11 @@ sub pre_start {
     my $mounted = `mount | grep -c "$FLASHCACHE_DEV on $FLASHCACHE_MOUNT"`;
     if ($mounted !~ /^\s*[1-9]/) {
         print "  [pre-start] 挂载缓存卷到 $FLASHCACHE_MOUNT\n";
-        system("mount $cache_path $FLASHCACHE_MOUNT 2>/dev/null");
+        my $rc = system("mount $cache_path $FLASHCACHE_MOUNT 2>/dev/null");
+        if ($rc != 0) {
+            print "  [pre-start] 警告: 挂载失败 (rc=$rc)，跳过预热\n";
+            return;
+        }
     }
 
     # 3. 预热缓存（块→文件翻译 + 按文件预热，容错）

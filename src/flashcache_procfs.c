@@ -1135,12 +1135,17 @@ flashcache_cached_blocks_show(struct seq_file *seq, void *v)
 
 	for (i = 0; i < total_blocks; i++) {
 		struct cacheblock *blk = &dmc->cache[i];
+		struct cache_set *set = &dmc->cache_sets[i / dmc->assoc];
+		unsigned long flags;
+		/* 加锁保护 cache_state 和 dbn 的一致性读取 */
+		spin_lock_irqsave(&set->set_spin_lock, flags);
 		if (blk->cache_state & VALID) {
 			const char *state = (blk->cache_state & DIRTY) ? "DIRTY" : "VALID";
 			seq_printf(seq, "%llu %s\n",
 				   (unsigned long long)blk->dbn, state);
 			cached++;
 		}
+		spin_unlock_irqrestore(&set->set_spin_lock, flags);
 	}
 	seq_printf(seq, "# cached_blocks=%d\n", cached);
 	return 0;

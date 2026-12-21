@@ -1,9 +1,7 @@
 #!/bin/bash
 # flashcache_flush - 下刷 flashcache 脏数据到低速层
 # 用法: flashcache_flush <cachedev_name>
-# 功能: 通过 dmsetup message do_sync 触发脏数据写回
-
-set -e
+# 功能: 通过 dmsetup message do_sync 触发脏数据写回，并轮询直到完成
 
 CACHEDEV="${1:?用法: flashcache_flush <cachedev_name>}"
 
@@ -14,13 +12,31 @@ if [ ! -b "/dev/mapper/${CACHEDEV}" ]; then
 fi
 
 echo "开始下刷脏数据到低速层..."
-sudo dmsetup message "${CACHEDEV}" 0 do_sync
+if ! sudo dmsetup message "${CACHEDEV}" 0 do_sync; then
+    echo "错误: do_sync 命令失败" >&2
+    exit 1
+fi
 
-echo "下刷已触发，脏数据将在后台写回"
-sleep 2
+# 轮询直到脏数据清零（最多等待 60 秒）
+MAX_WAIT=60
+WAITED=0
+while [ $WAITED -lt $MAX_WAIT ]; do
+    # 检查脏块数量（从 dmsetup status 提取）
+    DIRTY=$(sudo dmsetup status "${CACHEDEV}" 2>/dev/null | grep -oP 'dirty write hits\(\K[0-9]+' | head -1)
+    # 更可靠的方式：检查 metadata dirties 或 cleanings
+    # 如果状态里没有 dirty 信息，直接检查 nr_dirty
+    if [ -z "$DIRTY" ] || [ "$DIRTY" = "0" ]; then
+        # 再确认一次（避免误判）
+        sleep 1
+        DIRTY2=$(sudo dmsetup status "${CACHEDEV}" 2>/dev/null | grep -oP 'dirty write hits\(\K[0-9]+' | head -1)
+        if [ -z "$DIRTY2" ] || [ "$DIRTY2" = "0" ]; then
+            echo "下刷完成（等待 ${WAITED} 秒）"
+            exit 0
+        fi
+    fi
+    sleep 2
+    WAITED=$((WAITED + 2))
+done
 
-# 显示当前状态
-echo "当前缓存状态:"
-sudo dmsetup status "${CACHEDEV}" 2>/dev/null | head -5 || true
-
-echo "下刷完成"
+echo "警告: 下刷在 ${MAX_WAIT} 秒内未完成，可能有脏数据残留" >&2
+exit 1

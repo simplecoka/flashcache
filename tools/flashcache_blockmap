@@ -31,6 +31,14 @@ def get_file_blocks(filepath, fs_block_size):
         if result.returncode != 0:
             return {}
         
+        # 从输出解析实际的文件系统块大小（如 "N blocks of 4096 bytes"）
+        import re
+        m = re.search(r'blocks of (\d+) bytes', result.stdout)
+        if m:
+            actual_fs_block = int(m.group(1))
+            if actual_fs_block > 0:
+                fs_block_size = actual_fs_block
+        
         blocks = {}
         for line in result.stdout.splitlines():
             # 解析 extent 行: "   0:        0..    1023:     753664..    754687:   1024:"
