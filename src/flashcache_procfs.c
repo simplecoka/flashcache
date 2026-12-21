@@ -777,10 +777,12 @@ flashcache_writeback_sysctl_register(struct cache_c *dmc)
 	t = kmemdup(&flashcache_writeback_sysctl, sizeof(*t), GFP_KERNEL);
 	if (t == NULL)
 		return;
-	for (i = 0 ; i < ARRAY_SIZE(t->vars) - 1 ; i++) {
+	for (i = 0 ; i < ARRAY_SIZE(t->vars) ; i++) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(2,6,21)
 		t->vars[i].de = NULL;
 #endif
+		if (t->vars[i].procname == NULL)
+			continue;
 		t->vars[i].data = flashcache_find_sysctl_data(dmc, &t->vars[i]);
 		t->vars[i].extra1 = dmc;
 	}
@@ -833,10 +835,12 @@ flashcache_writethrough_sysctl_register(struct cache_c *dmc)
 	t = kmemdup(&flashcache_writethrough_sysctl, sizeof(*t), GFP_KERNEL);
 	if (t == NULL)
 		return;
-	for (i = 0 ; i < ARRAY_SIZE(t->vars) - 1 ; i++) {
+	for (i = 0 ; i < ARRAY_SIZE(t->vars) ; i++) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(2,6,21)
 		t->vars[i].de = NULL;
 #endif
+		if (t->vars[i].procname == NULL)
+			continue;
 		t->vars[i].data = flashcache_find_sysctl_data(dmc, &t->vars[i]);
 		t->vars[i].extra1 = dmc;
 	}
@@ -1112,6 +1116,49 @@ static struct proc_ops flashcache_version_operations = {
 		.proc_release	= single_release,
 };
 
+/*
+ * Export the list of cached blocks (dbn + state) for cache warmup.
+ * This allows exporting the cache contents to a file, which can be
+ * replayed on another host to pre-warm the cache.
+ */
+static int
+flashcache_cached_blocks_show(struct seq_file *seq, void *v)
+{
+	struct cache_c *dmc = seq->private;
+	int i;
+	int total_blocks = dmc->size / dmc->block_size;
+	int cached = 0;
+
+	seq_printf(seq, "# flashcache cached blocks export\n");
+	seq_printf(seq, "# block_size=%u\n", dmc->block_size);
+	seq_printf(seq, "# total_blocks=%d\n", total_blocks);
+
+	for (i = 0; i < total_blocks; i++) {
+		struct cacheblock *blk = &dmc->cache[i];
+		if (blk->cache_state & VALID) {
+			const char *state = (blk->cache_state & DIRTY) ? "DIRTY" : "VALID";
+			seq_printf(seq, "%llu %s\n",
+				   (unsigned long long)blk->dbn, state);
+			cached++;
+		}
+	}
+	seq_printf(seq, "# cached_blocks=%d\n", cached);
+	return 0;
+}
+
+static int
+flashcache_cached_blocks_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, &flashcache_cached_blocks_show, pde_data(inode));
+}
+
+static struct proc_ops flashcache_cached_blocks_operations = {
+	.proc_open	= flashcache_cached_blocks_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
 void
 flashcache_module_procfs_init(void)
 {
@@ -1250,6 +1297,19 @@ flashcache_ctr_procfs(struct cache_c *dmc)
 	#endif
 	kfree(s);
 
+	s = flashcache_cons_procfs_cachename(dmc, "flashcache_cached_blocks");
+	#if LINUX_VERSION_CODE < KERNEL_VERSION(3,10,0)
+		entry = create_proc_entry(s, 0, NULL);
+		if (entry) {
+			entry->proc_fops =  &flashcache_cached_blocks_operations;
+			entry->data = dmc;
+		}
+	#endif
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0)
+		entry = proc_create_data(s, 0, NULL, &flashcache_cached_blocks_operations, dmc);
+	#endif
+	kfree(s);
+
 	if (dmc->cache_mode == FLASHCACHE_WRITE_BACK)
 		flashcache_writeback_sysctl_register(dmc);
 	else
@@ -1274,6 +1334,10 @@ flashcache_dtr_procfs(struct cache_c *dmc)
 	kfree(s);
 
 	s = flashcache_cons_procfs_cachename(dmc, "flashcache_pidlists");
+	remove_proc_entry(s, NULL);
+	kfree(s);
+
+	s = flashcache_cons_procfs_cachename(dmc, "flashcache_cached_blocks");
 	remove_proc_entry(s, NULL);
 	kfree(s);
 

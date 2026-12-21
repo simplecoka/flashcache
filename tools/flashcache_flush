@@ -1,0 +1,26 @@
+#!/bin/bash
+# flashcache_flush - 下刷 flashcache 脏数据到低速层
+# 用法: flashcache_flush <cachedev_name>
+# 功能: 通过 dmsetup message do_sync 触发脏数据写回
+
+set -e
+
+CACHEDEV="${1:?用法: flashcache_flush <cachedev_name>}"
+
+# 检查缓存卷是否存在
+if [ ! -b "/dev/mapper/${CACHEDEV}" ]; then
+    echo "错误: 找不到缓存卷 /dev/mapper/${CACHEDEV}" >&2
+    exit 1
+fi
+
+echo "开始下刷脏数据到低速层..."
+sudo dmsetup message "${CACHEDEV}" 0 do_sync
+
+echo "下刷已触发，脏数据将在后台写回"
+sleep 2
+
+# 显示当前状态
+echo "当前缓存状态:"
+sudo dmsetup status "${CACHEDEV}" 2>/dev/null | head -5 || true
+
+echo "下刷完成"

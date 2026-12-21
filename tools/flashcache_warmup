@@ -1,0 +1,49 @@
+#!/bin/bash
+# flashcache_warmup - 按导出的缓存块列表预热缓存
+# 用法: flashcache_warmup <cachedev_path> <blocks_json>
+# 功能: 读取 JSON 中的块号列表，顺序读取这些块，触发缓存填充
+
+set -e
+
+CACHE_PATH="${1:?用法: flashcache_warmup <cachedev_path> <blocks_json>}"
+BLOCKS_JSON="${2:?用法: flashcache_warmup <cachedev_path> <blocks_json>}"
+
+if [ ! -f "$BLOCKS_JSON" ]; then
+    echo "错误: 找不到块列表文件 ${BLOCKS_JSON}" >&2
+    exit 1
+fi
+
+if [ ! -b "$CACHE_PATH" ]; then
+    echo "错误: 找不到缓存设备 ${CACHE_PATH}" >&2
+    exit 1
+fi
+
+# 解析块大小（字节）
+BLOCK_SIZE=$(python3 -c "import json; d=json.load(open('$BLOCKS_JSON')); print(d['block_size_bytes'])" 2>/dev/null || echo 4096)
+
+# 提取块号列表
+BLOCKS=$(python3 -c "import json; d=json.load(open('$BLOCKS_JSON')); print(' '.join(str(b['dbn']) for b in d['blocks']))" 2>/dev/null)
+
+if [ -z "$BLOCKS" ]; then
+    echo "错误: 块列表为空" >&2
+    exit 1
+fi
+
+TOTAL=$(echo "$BLOCKS" | wc -w)
+echo "开始预热: ${TOTAL} 个块, 块大小 ${BLOCK_SIZE} 字节"
+
+# 顺序读取每个块（用 dd 读取，触发缓存填充）
+COUNT=0
+for dbn in $BLOCKS; do
+    # 计算字节偏移
+    OFFSET=$((dbn * 512))
+    # 读取该块（丢弃输出，只触发缓存）
+    dd if="$CACHE_PATH" of=/dev/null bs=512 skip=$dbn count=$((BLOCK_SIZE / 512)) status=none 2>/dev/null || true
+    COUNT=$((COUNT + 1))
+    # 每 1000 个块打印进度
+    if [ $((COUNT % 1000)) -eq 0 ]; then
+        echo "  已预热 ${COUNT}/${TOTAL} 个块"
+    fi
+done
+
+echo "预热完成: ${COUNT} 个块"

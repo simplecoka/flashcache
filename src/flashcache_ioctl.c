@@ -527,15 +527,27 @@ flashcache_message(struct dm_target *ti, unsigned argc, char **argv, char *resul
 	/*
 	 * whitelist|blacklist add|del <pid>
 	 * whitelist|blacklist delall
+	 * do_sync
 	 */
-	if (argc < 2)
+	if (argc < 1)
 		return -EINVAL;
 
 	/* Decode the primary command. */
 	if (strcmp(argv[0], "whitelist") == 0) {
+		if (argc < 2)
+			return -EINVAL;
 		list = FLASHCACHE_WHITELIST;
 	} else if (strcmp(argv[0], "blacklist") == 0) {
+		if (argc < 2)
+			return -EINVAL;
 		list = FLASHCACHE_BLACKLIST;
+	} else if (strcmp(argv[0], "do_sync") == 0) {
+		/* Flush all dirty blocks to the backing device */
+		dmc->sysctl_stop_sync = 0;
+		cancel_delayed_work(&dmc->delayed_clean);
+		flush_scheduled_work();
+		flashcache_sync_all(dmc);
+		return 0;
 	} else {
 		return -EINVAL;
 	}
