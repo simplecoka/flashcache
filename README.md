@@ -133,6 +133,45 @@ bash flashcache_test.sh
 
 详见 / See [flashcache_test_report.md](flashcache_test_report.md)。
 
+## Proxmox VE 集成 / Proxmox VE Integration
+
+本仓库提供与 Proxmox VE 的分层缓存自动化集成，实现 VM 生命周期内的缓存管理：
+
+This repository provides automated tiered-cache integration with Proxmox VE, managing the cache across the VM lifecycle:
+
+| 阶段 / Phase | 动作 / Action |
+|------|------|
+| pre-start | 加载缓存 + 块→文件翻译 + 按文件预热 / Load cache + block-to-file translation + file-based warmup |
+| pre-stop | 下刷脏数据到低速层 / Flush dirty data to slow tier |
+| post-stop | 导出缓存块列表 + 块→文件翻译 / Export cached blocks + block-to-file translation |
+
+配置 / Configure：
+
+```bash
+qm set <vmid> --hookscript local:snippets/flashcache_hook.pl
+```
+
+详见 / See [docs/pve-integration.md](docs/pve-integration.md)。
+
+## 块号→文件翻译 / Block-to-File Translation
+
+flashcache 是块级缓存，只知道块号。本仓库提供用户态翻译工具，将块号翻译为文件路径+偏移量+长度，并处理文件缺失、长度不足等容错场景：
+
+flashcache is a block-level cache that only knows block numbers. This repository provides a userspace translation tool that maps block numbers to file paths + offsets + lengths, with fault tolerance for missing files and insufficient lengths:
+
+```bash
+# 导出缓存块列表 / Export cached blocks
+flashcache_export <cachedev> cached_blocks.json
+
+# 块号→文件翻译 / Block-to-file translation
+flashcache_blockmap cached_blocks.json /mnt/data blockmap.json
+
+# 按文件预热（容错）/ File-based warmup (fault-tolerant)
+flashcache_warmup_files blockmap.json
+```
+
+详见 / See [docs/boundary-test-report.md](docs/boundary-test-report.md)。
+
 ## 许可证 / License
 
 [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0)
