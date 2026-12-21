@@ -1,78 +1,91 @@
-#!/bin/bash
-# flashcache_export - 导出 flashcache 缓存块列表
-# 用法: flashcache_export <cachedev_name> [output_file]
-# 输出: JSON 格式的缓存块列表，供 flashcache_warmup 或其他主机复用
+#!/usr/bin/env python3
+"""
+flashcache_export - 导出 flashcache 缓存块列表为 JSON
 
-set -e
+用法: flashcache_export <cachedev_name> [output.json]
+"""
 
-CACHEDEV="${1:?用法: flashcache_export <cachedev_name> [output_file]}"
-OUTPUT="${2:-/tmp/flashcache_cached_blocks_${CACHEDEV}.json}"
+import json
+import os
+import sys
+import datetime
 
-# 找到 procfs 路径
-PROC_DIR="/proc/flashcache"
-CACHE_NAME=""
+def find_cache_dir(cachedev):
+    """在 /proc/flashcache 下查找匹配的缓存设备目录"""
+    proc_dir = "/proc/flashcache"
+    for name in os.listdir(proc_dir):
+        if name == "flashcache_version":
+            continue
+        if cachedev in name:
+            return os.path.join(proc_dir, name)
+    return None
 
-# 查找匹配的缓存设备目录
-for dir in "${PROC_DIR}"/*/; do
-    name=$(basename "$dir")
-    # 缓存设备名格式: <cache_dev>+<disk_dev>
-    if echo "$name" | grep -q "${CACHEDEV}"; then
-        CACHE_NAME="$name"
-        break
-    fi
-done
-
-if [ -z "$CACHE_NAME" ]; then
-    echo "错误: 找不到缓存设备 ${CACHEDEV}" >&2
-    echo "可用的缓存设备:" >&2
-    ls "${PROC_DIR}/" 2>/dev/null | grep -v flashcache_version
-    exit 1
-fi
-
-BLOCKS_FILE="${PROC_DIR}/${CACHE_NAME}/flashcache_cached_blocks"
-
-if [ ! -f "$BLOCKS_FILE" ]; then
-    echo "错误: 找不到 cached_blocks 接口 ${BLOCKS_FILE}" >&2
-    exit 1
-fi
-
-# 解析块列表
-BLOCK_SIZE=$(grep '^# block_size=' "$BLOCKS_FILE" | cut -d= -f2)
-TOTAL_BLOCKS=$(grep '^# total_blocks=' "$BLOCKS_FILE" | cut -d= -f2)
-CACHED_COUNT=$(grep '^# cached_blocks=' "$BLOCKS_FILE" | cut -d= -f2)
-
-# 生成 JSON
-{
-    echo "{"
-    echo "  \"version\": 1,"
-    echo "  \"cache_dev\": \"${CACHEDEV}\","
-    echo "  \"cache_name\": \"${CACHE_NAME}\","
-    echo "  \"block_size_sectors\": ${BLOCK_SIZE},"
-    echo "  \"block_size_bytes\": $((BLOCK_SIZE * 512)),"
-    echo "  \"total_blocks\": ${TOTAL_BLOCKS},"
-    echo "  \"cached_blocks\": ${CACHED_COUNT},"
-    echo "  \"exported_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\","
-    echo "  \"blocks\": ["
+def main():
+    if len(sys.argv) < 2:
+        print(f"用法: {sys.argv[0]} <cachedev_name> [output.json]", file=sys.stderr)
+        sys.exit(1)
     
-    # 输出块列表（跳过注释行）
-    FIRST=1
-    while read -r dbn state; do
-        case "$dbn" in
-            \#*) continue ;;
-            "") continue ;;
-        esac
-        if [ $FIRST -eq 1 ]; then
-            FIRST=0
-        else
-            echo ","
-        fi
-        printf '    {"dbn": %s, "state": "%s"}' "$dbn" "$state"
-    done < "$BLOCKS_FILE"
+    cachedev = sys.argv[1]
+    output = sys.argv[2] if len(sys.argv) > 2 else f"/tmp/flashcache_cached_blocks_{cachedev}.json"
     
-    echo ""
-    echo "  ]"
-    echo "}"
-} > "$OUTPUT"
+    cache_dir = find_cache_dir(cachedev)
+    if not cache_dir:
+        print(f"错误: 找不到缓存设备 {cachedev}", file=sys.stderr)
+        print("可用的缓存设备:", file=sys.stderr)
+        for name in os.listdir("/proc/flashcache"):
+            if name != "flashcache_version":
+                print(f"  {name}", file=sys.stderr)
+        sys.exit(1)
+    
+    blocks_file = os.path.join(cache_dir, "flashcache_cached_blocks")
+    if not os.path.exists(blocks_file):
+        print(f"错误: 找不到 cached_blocks 接口 {blocks_file}", file=sys.stderr)
+        sys.exit(1)
+    
+    # 解析 cached_blocks 输出
+    block_size = 0
+    total_blocks = 0
+    blocks = []
+    
+    with open(blocks_file) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith('#'):
+                if 'block_size=' in line:
+                    block_size = int(line.split('=')[1])
+                elif 'total_blocks=' in line:
+                    total_blocks = int(line.split('=')[1])
+                continue
+            if not line:
+                continue
+            # 解析 "dbn state" 格式
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    dbn = int(parts[0])
+                    state = parts[1]
+                    blocks.append({'dbn': dbn, 'state': state})
+                except ValueError:
+                    continue
+    
+    # 生成 JSON
+    result = {
+        'version': 1,
+        'cache_dev': cachedev,
+        'cache_name': os.path.basename(cache_dir),
+        'block_size_sectors': block_size,
+        'block_size_bytes': block_size * 512,
+        'total_blocks': total_blocks,
+        'cached_blocks': len(blocks),
+        'exported_at': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'blocks': blocks
+    }
+    
+    with open(output, 'w') as f:
+        json.dump(result, f, indent=2)
+    
+    print(f"已导出 {len(blocks)} 个缓存块到 {output}", file=sys.stderr)
+    print(f"块大小: {block_size * 512} 字节", file=sys.stderr)
 
-echo "已导出 ${CACHED_COUNT} 个缓存块到 ${OUTPUT}"
-echo "块大小: $((BLOCK_SIZE * 512)) 字节"
+if __name__ == '__main__':
+    main()

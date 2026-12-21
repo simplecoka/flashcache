@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""
+flashcache_blockmap - 将 flashcache 缓存块号翻译为文件路径 + 偏移量 + 长度
+
+功能:
+  1. 输入 cached_blocks JSON（块号列表，dbn 是扇区号）和挂载点
+  2. 遍历挂载点下所有文件，用 filefrag 建立物理块号 -> 文件的反向索引
+  3. 对每个缓存块，翻译为 (文件路径, 文件内偏移, 长度)
+  4. 容错处理: 文件缺失、长度不足、块不在任何文件中
+
+用法:
+  flashcache_blockmap <cached_blocks.json> <mount_point> [output.json]
+"""
+
+import json
+import os
+import subprocess
+import sys
+from collections import defaultdict
+
+# flashcache 的 dbn 是扇区号（512 字节），filefrag 的物理块是文件系统块（通常 4096 字节）
+SECTOR_SIZE = 512
+
+def get_file_blocks(filepath, fs_block_size):
+    """用 filefrag 获取文件的物理块映射，返回 {扇区号: 文件内字节偏移}"""
+    try:
+        result = subprocess.run(
+            ['filefrag', '-e', filepath],
+            capture_output=True, text=True, timeout=30
+        )
+        if result.returncode != 0:
+            return {}
+        
+        blocks = {}
+        for line in result.stdout.splitlines():
+            # 解析 extent 行: "   0:        0..    1023:     753664..    754687:   1024:"
+            if ':' not in line or 'ext:' in line or 'File size' in line or 'Filesystem' in line:
+                continue
+            parts = line.split(':')
+            if len(parts) < 4:
+                continue
+            try:
+                logical_part = parts[1].strip()
+                physical_part = parts[2].strip()
+                length_part = parts[3].strip()
+                
+                # 解析 logical: "0..1023" 或 "0"
+                if '..' in logical_part:
+                    logical_start = int(logical_part.split('..')[0])
+                else:
+                    logical_start = int(logical_part)
+                
+                # 解析 physical: "753664..754687" 或 "753664"
+                if '..' in physical_part:
+                    phys_start = int(physical_part.split('..')[0])
+                else:
+                    phys_start = int(physical_part)
+                
+                length = int(length_part.strip())
+                
+                # 物理块号（文件系统块）-> 扇区号
+                # 文件系统块大小 = fs_block_size 字节，扇区 = 512 字节
+                sectors_per_fs_block = fs_block_size // SECTOR_SIZE
+                
+                for i in range(length):
+                    sector = (phys_start + i) * sectors_per_fs_block
+                    # 文件内字节偏移 = 逻辑块号 * 文件系统块大小
+                    byte_offset = (logical_start + i) * fs_block_size
+                    blocks[sector] = byte_offset
+            except (ValueError, IndexError):
+                continue
+        return blocks
+    except (subprocess.TimeoutExpired, OSError):
+        return {}
+
+def build_block_index(mount_point, fs_block_size):
+    """遍历挂载点下所有文件，建立扇区号 -> (文件路径, 字节偏移) 的反向索引"""
+    index = {}
+    file_count = 0
+    
+    for root, dirs, files in os.walk(mount_point):
+        for filename in files:
+            filepath = os.path.join(root, filename)
+            if not os.path.isfile(filepath) or os.path.islink(filepath):
+                continue
+            try:
+                file_blocks = get_file_blocks(filepath, fs_block_size)
+                for sector, byte_offset in file_blocks.items():
+                    index[sector] = (filepath, byte_offset)
+                file_count += 1
+            except OSError:
+                continue
+    
+    return index, file_count
+
+def translate_blocks(cached_blocks, mount_point, block_size):
+    """将缓存块号翻译为文件路径 + 偏移量 + 长度"""
+    # block_size 是 flashcache 的块大小（字节），也是文件系统块大小
+    fs_block_size = block_size
+    
+    print(f"构建块索引: 遍历 {mount_point} 下的文件...", file=sys.stderr)
+    index, file_count = build_block_index(mount_point, fs_block_size)
+    print(f"已索引 {file_count} 个文件, {len(index)} 个扇区", file=sys.stderr)
+    
+    file_blocks = defaultdict(list)
+    mapped = 0
+    unmapped = 0
+    
+    for block in cached_blocks:
+        dbn = block['dbn']
+        state = block.get('state', 'VALID')
+        
+        if dbn in index:
+            filepath, byte_offset = index[dbn]
+            file_blocks[filepath].append({
+                'dbn': dbn,
+                'offset': byte_offset,
+                'length': block_size,
+                'state': state
+            })
+            mapped += 1
+        else:
+            unmapped += 1
+    
+    files = []
+    for filepath, blocks in file_blocks.items():
+        # 容错: 文件缺失
+        if not os.path.exists(filepath):
+            print(f"警告: 文件已缺失: {filepath}", file=sys.stderr)
+            continue
+        
+        file_size = os.path.getsize(filepath)
+        valid_blocks = []
+        for block in blocks:
+            # 容错: 长度不足
+            if block['offset'] + block['length'] > file_size:
+                if block['offset'] < file_size:
+                    block['length'] = file_size - block['offset']
+                    valid_blocks.append(block)
+                else:
+                    print(f"警告: 偏移超出文件大小: {filepath} (偏移 {block['offset']} >= 大小 {file_size})", file=sys.stderr)
+                continue
+            valid_blocks.append(block)
+        
+        if valid_blocks:
+            files.append({
+                'path': filepath,
+                'size': file_size,
+                'blocks': valid_blocks
+            })
+    
+    return {
+        'version': 1,
+        'mount_point': mount_point,
+        'block_size': block_size,
+        'total_blocks': len(cached_blocks),
+        'mapped_blocks': mapped,
+        'unmapped_blocks': unmapped,
+        'files': files
+    }
+
+def main():
+    if len(sys.argv) < 3:
+        print(f"用法: {sys.argv[0]} <cached_blocks.json> <mount_point> [output.json]", file=sys.stderr)
+        sys.exit(1)
+    
+    blocks_file = sys.argv[1]
+    mount_point = sys.argv[2]
+    output_file = sys.argv[3] if len(sys.argv) > 3 else None
+    
+    with open(blocks_file) as f:
+        data = json.load(f)
+    
+    cached_blocks = data.get('blocks', [])
+    block_size = data.get('block_size_bytes', 4096)
+    
+    result = translate_blocks(cached_blocks, mount_point, block_size)
+    
+    output = json.dumps(result, indent=2, ensure_ascii=False)
+    if output_file:
+        with open(output_file, 'w') as f:
+            f.write(output)
+        print(f"已输出到 {output_file}", file=sys.stderr)
+    else:
+        print(output)
+    
+    print(f"总块数: {result['total_blocks']}, 映射: {result['mapped_blocks']}, 未映射: {result['unmapped_blocks']}", file=sys.stderr)
+
+if __name__ == '__main__':
+    main()

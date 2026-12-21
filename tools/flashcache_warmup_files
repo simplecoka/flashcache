@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""
+flashcache_warmup_files - 基于文件映射的缓存预热工具
+
+功能:
+  1. 输入 blockmap 输出（文件路径 + 偏移量 + 长度）
+  2. 对每个文件，读取指定偏移量范围，触发缓存填充
+  3. 容错: 文件缺失跳过、长度不足截断、读取失败记录
+
+用法:
+  flashcache_warmup_files <blockmap.json> [--dry-run]
+
+与 flashcache_warmup 的区别:
+  - flashcache_warmup: 直接读块号（可能因文件变化而失效）
+  - flashcache_warmup_files: 读文件偏移（文件变化时自动容错）
+"""
+
+import json
+import os
+import sys
+
+def warmup_file(filepath, blocks, dry_run=False):
+    """预热单个文件的指定块"""
+    if not os.path.exists(filepath):
+        print(f"跳过: 文件缺失 {filepath}", file=sys.stderr)
+        return 0, len(blocks)
+    
+    file_size = os.path.getsize(filepath)
+    warmed = 0
+    skipped = 0
+    
+    try:
+        with open(filepath, 'rb') as f:
+            for block in blocks:
+                offset = block['offset']
+                length = block['length']
+                
+                # 长度不足容错
+                if offset >= file_size:
+                    skipped += 1
+                    continue
+                if offset + length > file_size:
+                    length = file_size - offset
+                
+                if dry_run:
+                    warmed += 1
+                    continue
+                
+                # 读取该块，触发缓存填充
+                f.seek(offset)
+                f.read(length)
+                warmed += 1
+    except OSError as e:
+        print(f"错误: 读取 {filepath} 失败: {e}", file=sys.stderr)
+    
+    return warmed, skipped
+
+def main():
+    if len(sys.argv) < 2:
+        print(f"用法: {sys.argv[0]} <blockmap.json> [--dry-run]", file=sys.stderr)
+        sys.exit(1)
+    
+    blockmap_file = sys.argv[1]
+    dry_run = '--dry-run' in sys.argv
+    
+    with open(blockmap_file) as f:
+        data = json.load(f)
+    
+    files = data.get('files', [])
+    total_warmed = 0
+    total_skipped = 0
+    
+    print(f"开始预热 {len(files)} 个文件...", file=sys.stderr)
+    
+    for file_info in files:
+        filepath = file_info['path']
+        blocks = file_info['blocks']
+        warmed, skipped = warmup_file(filepath, blocks, dry_run)
+        total_warmed += warmed
+        total_skipped += skipped
+    
+    print(f"预热完成: {total_warmed} 个块, 跳过 {total_skipped} 个块", file=sys.stderr)
+    
+    if dry_run:
+        print("(dry-run 模式，未实际读取)", file=sys.stderr)
+
+if __name__ == '__main__':
+    main()

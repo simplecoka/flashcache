@@ -7,6 +7,7 @@
 1. **关机/休眠时**：自动下刷脏数据到低速层（flush）
 2. **开机/恢复时**：自动加载缓存并预热，降低缓存预热时间
 3. **缓存列表导出**：导出被缓存的数据块列表，供其他主机复用（微服务部署场景）
+4. **块号→文件翻译**：将块号翻译为文件路径+偏移量+长度，处理文件缺失/长度不足
 
 ## 架构
 
@@ -15,93 +16,113 @@
 │                    Proxmox VE 节点                           │
 │                                                              │
 │  VM 生命周期 (hookscript)                                    │
-│  ├─ pre-start  → flashcache_warmup（按列表预热缓存）          │
+│  ├─ pre-start  → flashcache_warmup_files（按文件预热）        │
 │  ├─ post-start → 记录状态                                    │
 │  ├─ pre-stop   → flashcache_flush（下刷脏数据）               │
-│  └─ post-stop  → flashcache_export（导出缓存块列表）          │
+│  └─ post-stop  → flashcache_export + blockmap（导出+翻译）    │
 │                                                              │
-│  flashcache 内核模块（新增接口）                              │
+│  flashcache 内核模块                                         │
 │  ├─ /proc/flashcache/<dev>/flashcache_cached_blocks          │
 │  │    → 导出缓存块列表（dbn + 状态）                          │
+│  ├─ /proc/sys/dev/flashcache/<dev>/ → sysctl 调优接口        │
 │  └─ dmsetup message do_sync → 下刷脏数据                     │
 │                                                              │
 │  用户态工具                                                  │
-│  ├─ flashcache_export  → 导出缓存块列表（JSON）               │
-│  ├─ flashcache_warmup  → 按列表预热缓存                       │
-│  ├─ flashcache_flush   → 下刷脏数据                           │
-│  └─ flashcache_hook.pl → PVE hookscript                      │
+│  ├─ flashcache_export      → 导出缓存块列表（JSON）           │
+│  ├─ flashcache_blockmap    → 块号→文件路径翻译（容错）        │
+│  ├─ flashcache_warmup_files→ 按文件预热（容错）               │
+│  ├─ flashcache_flush       → 下刷脏数据                       │
+│  └─ flashcache_hook.pl     → PVE hookscript                  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-## 新增功能说明
+## 核心设计：块号 → 文件翻译
 
-### 1. 内核模块新增接口
+### 为什么需要翻译
 
-#### cached_blocks 导出接口
+flashcache 是**块级缓存**，只知道"哪些磁盘块被缓存了"（dbn 扇区号），不知道这些块对应哪些文件。
 
-`/proc/flashcache/<cache_dev>+<disk_dev>/flashcache_cached_blocks`
+关机后，文件可能被修改（块信息失效）；远程主机文件可能不一致（文件缺失、长度不足）。
 
-导出所有被缓存块的 dbn（磁盘块号）和状态：
+因此需要**用户态翻译工具**，在调用内核态预热之前，把块号翻译为文件路径+偏移量+长度，并处理容错。
+
+### 翻译流程
 
 ```
-# flashcache cached blocks export
-# block_size=8
-# total_blocks=16256
-4088 DIRTY
-4080 DIRTY
-4072 DIRTY
-...
-# cached_blocks=7679
+1. flashcache_export 导出缓存块列表（dbn 扇区号）
+        ↓
+2. flashcache_blockmap 遍历挂载点文件，用 filefrag 建立
+   物理块号 → (文件路径, 偏移量) 反向索引
+        ↓
+3. 对每个缓存块，翻译为 (文件路径, 文件内偏移, 长度)
+        ↓
+4. 容错处理:
+   - 文件缺失 → 跳过，记录警告
+   - 长度不足 → 截断到文件实际大小
+   - 块不在任何文件 → 标记为未映射
+        ↓
+5. flashcache_warmup_files 按文件偏移读取，触发缓存填充
 ```
 
-#### do_sync 下刷命令
+### 容错处理
+
+| 场景 | 处理方式 |
+|------|---------|
+| 文件已删除 | 跳过该块，记录警告 |
+| 文件被截断（长度不足） | 截断到实际大小，只预热存在的部分 |
+| 偏移超出文件大小 | 跳过该块 |
+| 块不在任何文件（元数据块） | 标记为未映射 |
+| 远程主机文件不一致 | 预热前校验文件存在性和大小 |
+
+## 工具说明
+
+### flashcache_export
+
+导出缓存块列表为 JSON：
 
 ```bash
-dmsetup message <cachedev> 0 do_sync
+flashcache_export <cachedev> [output.json]
 ```
 
-触发所有脏数据写回低速层。
+### flashcache_blockmap
 
-### 2. 用户态工具
-
-| 工具 | 功能 | 用法 |
-|------|------|------|
-| flashcache_export | 导出缓存块列表 | `flashcache_export <cachedev> [output.json]` |
-| flashcache_warmup | 按列表预热 | `flashcache_warmup <cachedev_path> <blocks.json>` |
-| flashcache_flush | 下刷脏数据 | `flashcache_flush <cachedev>` |
-| flashcache_hook.pl | PVE hookscript | 见下文 |
-
-### 3. PVE hookscript 集成
-
-#### 安装
+块号 → 文件翻译（核心工具）：
 
 ```bash
-# 1. 复制工具到系统路径
-sudo cp tools/flashcache_* /usr/local/bin/
-sudo cp tools/flashcache_hook.pl /var/lib/vz/snippets/
-
-# 2. 配置 VM 使用 hookscript
-qm set <vmid> --hookscript local:snippets/flashcache_hook.pl
+flashcache_blockmap <cached_blocks.json> <mount_point> [output.json]
 ```
 
-#### 阶段映射
+输出 JSON 包含每个文件的路径、大小、以及对应的块（偏移量+长度）。
 
-| 阶段 | 动作 |
-|------|------|
-| pre-start | 加载缓存 + 预热（降低预热时间） |
-| post-start | 记录启动状态 |
-| pre-stop | 下刷脏数据到低速层 |
-| post-stop | 导出缓存块列表 |
+### flashcache_warmup_files
 
-#### 环境变量配置
-
-在 hookscript 顶部或通过环境变量配置：
+按文件预热（容错）：
 
 ```bash
-FLASHCACHE_DEV=cachedev        # 缓存卷名
-FLASHCACHE_PATH=/usr/local/bin # 工具路径
-EXPORT_DIR=/var/lib/flashcache # 导出目录
-WARMUP_LIST=                   # 预热列表（可选，默认自动查找最新）
+flashcache_warmup_files <blockmap.json> [--dry-run]
+```
+
+### flashcache_flush
+
+下刷脏数据：
+
+```bash
+flashcache_flush <cachedev>
+```
+
+## sysctl 接口
+
+已修复 sysctl 接口，可通过以下方式调优：
+
+```bash
+# 查看所有参数
+ls /proc/sys/dev/flashcache/<dev>/
+
+# 调整脏数据阈值
+echo 30 > /proc/sys/dev/flashcache/<dev>/dirty_thresh_pct
+
+# 触发下刷
+echo 1 > /proc/sys/dev/flashcache/<dev>/do_sync
 ```
 
 ## 微服务部署场景
@@ -109,27 +130,15 @@ WARMUP_LIST=                   # 预热列表（可选，默认自动查找最�
 ```
 主机 A（构建缓存）          主机 B（复用缓存）
      │                          │
-     │ post-stop 导出列表        │
-     ├──> cached_blocks.json ────┤
-     │                          │ pre-start 预热
-     │                          ├──> 读块列表 → 缓存填充
+     │ post-stop:               │
+     │  1. export 块列表        │
+     │  2. blockmap 翻译        │
+     ├──> blockmap.json ────────┤
+     │                          │ pre-start:
+     │                          │  1. 校验文件存在/大小
+     │                          │  2. warmup_files 预热
      │                          │
      └── 快速启动（低预热时间）  └── 快速启动
-```
-
-### 使用步骤
-
-1. **主机 A**：VM 关机时，hookscript 自动导出缓存块列表到 `/var/lib/flashcache/vm<vmid>-cached-blocks.json`
-2. **传输列表**：把 JSON 文件复制到主机 B
-3. **主机 B**：VM 开机时，hookscript 自动按列表预热缓存
-
-## 测试
-
-```bash
-# 端到端测试
-flashcache_export loop1 cached_blocks.json   # 导出
-flashcache_warmup /dev/mapper/cachedev cached_blocks.json  # 预热
-flashcache_flush cachedev                     # 下刷
 ```
 
 ## 设计文档

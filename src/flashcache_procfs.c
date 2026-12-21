@@ -269,7 +269,7 @@ flashcache_lru_hot_pct_sysctl(ctl_table *table, int write,
  * entries - zero padded at the end ! Therefore the NUM_*_SYSCTLS
  * is 1 more than then number of sysctls.
  */
-#define FLASHCACHE_NUM_WRITEBACK_SYSCTLS	22
+#define FLASHCACHE_NUM_WRITEBACK_SYSCTLS	21
 
 static struct flashcache_writeback_sysctl_table {
 	struct ctl_table_header *sysctl_header;
@@ -547,7 +547,7 @@ static struct flashcache_writeback_sysctl_table {
  * entries - zero padded at the end ! Therefore the NUM_*_SYSCTLS
  * is 1 more than then number of sysctls.
  */
-#define FLASHCACHE_NUM_WRITETHROUGH_SYSCTLS	11
+#define FLASHCACHE_NUM_WRITETHROUGH_SYSCTLS	10
 
 static struct flashcache_writethrough_sysctl_table {
 	struct ctl_table_header *sysctl_header;
@@ -800,7 +800,7 @@ flashcache_writeback_sysctl_register(struct cache_c *dmc)
 	
 	char sysctl_path[128];
 	snprintf(sysctl_path, sizeof(sysctl_path), "dev/flashcache/%s", t->dev[0].procname);
-	t->sysctl_header = register_sysctl(sysctl_path, t->vars);
+	t->sysctl_header = register_sysctl_sz(sysctl_path, t->vars, FLASHCACHE_NUM_WRITEBACK_SYSCTLS);
 	if (t->sysctl_header == NULL)
 		goto out;
 	
@@ -858,7 +858,7 @@ flashcache_writethrough_sysctl_register(struct cache_c *dmc)
 
 	char sysctl_path[128];
 	snprintf(sysctl_path, sizeof(sysctl_path), "dev/flashcache/%s", t->dev[0].procname);
-	t->sysctl_header = register_sysctl(sysctl_path, t->vars);
+	t->sysctl_header = register_sysctl_sz(sysctl_path, t->vars, FLASHCACHE_NUM_WRITETHROUGH_SYSCTLS);
 	if (t->sysctl_header == NULL)
 		goto out;
 	
