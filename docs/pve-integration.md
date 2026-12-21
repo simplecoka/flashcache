@@ -141,6 +141,18 @@ echo 1 > /proc/sys/dev/flashcache/<dev>/do_sync
      └── 快速启动（低预热时间）  └── 快速启动
 ```
 
+## 边界测试
+
+完整的边界测试套件（18 个测试用例）覆盖：空块列表、文件缺失、长度不足、偏移越界、元数据块、特殊字符文件名、空文件、dry-run、无效 JSON、不存在的挂载点等。
+
+运行方式：
+
+```bash
+sudo python3 tools/flashcache_boundary_test.py
+```
+
+详见 [docs/boundary-test-report.md](docs/boundary-test-report.md)。
+
 ## 设计文档
 
 详见 [docs/design.md](docs/design.md)
